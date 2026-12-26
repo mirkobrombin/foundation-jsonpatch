@@ -1,0 +1,278 @@
+package jsonpatch
+
+import jsontree
+import std.text
+import vec
+
+// Tells why a patch does not fit. The document stays as it was.
+struct Fault {
+    // Holds the place of the operation in the patch, counted from zero.
+    Operation usize
+    // Holds the reason for people.
+    Reason String
+    // Tells that a value was not the one that the patch expects, so that
+    // somebody else has changed it.
+    IsTest bool
+}
+
+// Applies a patch after RFC 6902: a list of operations, all of which must
+// work.
+fn Apply(
+    document jsontree.Document,
+    patch jsontree.Document
+) Result<jsontree.Document, Fault> {
+    var into = newTree()
+    into.root = into.load(document, document.Root())
+    match patch.Kind(patch.Root()) {
+        List: {}
+        _: {
+            return .Err(faultAt(0, "the patch is no list"))
+        }
+    }
+    var at usize = 0
+    while true {
+        const one = patch.Item(patch.Root(), at) else {
+            break
+        }
+        const reason = operate(&into, patch, one) else {
+            at += 1
+            continue
+        }
+        return .Err(faultAt(at, reason))
+    }
+    const out = into.document(into.root) else reason {
+        return .Err(faultAt(at, reason))
+    }
+    .Ok(out)
+}
+
+fn faultAt(at usize, reason String) Fault {
+    Fault {
+        Operation = at
+        Reason = text.Copy(reason)
+        IsTest = reason == differs()
+    }
+}
+
+fn differs() String {
+    "the value is not the expected one"
+}
+
+fn field(from jsontree.Document, node jsontree.Node, name String) String {
+    const found = from.Field(node, name) else {
+        return "?"
+    }
+    const out = from.AsString(found) else {
+        return "?"
+    }
+    out
+}
+
+// Does one operation and returns what is wrong with it.
+fn operate(
+    &into tree,
+    patch jsontree.Document,
+    node jsontree.Node
+) Option<String> {
+    const name = field(patch, node, "op")
+    const path = partsOf(field(patch, node, "path")) else {
+        return .Some("the path is missing or wrong")
+    }
+    if name == "remove" return removeAt(&into, path)
+    if name == "move" || name == "copy" {
+        const from = partsOf(field(patch, node, "from")) else {
+            return .Some("the source is missing or wrong")
+        }
+        return transfer(&into, from, path, name == "copy")
+    }
+    if name != "add" && name != "replace" && name != "test" {
+        return .Some("the operation is not known")
+    }
+    const value = patch.Field(node, "value") else {
+        return .Some("the value is missing")
+    }
+    if name == "test" return testAt(into, path, patch, value)
+    const kid = into.load(patch, value)
+    if name == "replace" return replaceAt(&into, path, kid)
+    addAt(&into, path, kid)
+}
+
+fn missing() Option<String> {
+    .Some("there is no value at the path")
+}
+
+fn testAt(
+    from tree,
+    path vec.Vec<String>,
+    patch jsontree.Document,
+    value jsontree.Node
+) Option<String> {
+    const node = find(from, path, path.Len()) else {
+        return missing()
+    }
+    const found = from.document(node) else reason {
+        return .Some(reason)
+    }
+    if found.Same(found.Root(), patch, value) return .None
+    .Some(differs())
+}
+
+fn removeAt(&into tree, path vec.Vec<String>) Option<String> {
+    if path.IsEmpty() return .Some("the whole document cannot be removed")
+    const parent = find(into, path, path.Len() - 1) else {
+        return missing()
+    }
+    const at = into.step(parent, lastOf(path)) else {
+        return missing()
+    }
+    into.cut(parent, at)
+    .None
+}
+
+fn replaceAt(
+    &into tree,
+    path vec.Vec<String>,
+    kid usize
+) Option<String> {
+    if path.IsEmpty() {
+        into.root = kid
+        return .None
+    }
+    const parent = find(into, path, path.Len() - 1) else {
+        return missing()
+    }
+    const at = into.step(parent, lastOf(path)) else {
+        return missing()
+    }
+    into.change(parent, at, kid)
+    .None
+}
+
+fn addAt(&into tree, path vec.Vec<String>, kid usize) Option<String> {
+    if path.IsEmpty() {
+        into.root = kid
+        return .None
+    }
+    const parent = find(into, path, path.Len() - 1) else {
+        return missing()
+    }
+    const kind = into.kinds.At(parent)
+    const last = lastOf(path)
+    if kind == 2 {
+        into.setKey(parent, last, kid)
+        return .None
+    }
+    if kind == 0 return .Some("the value above holds no others")
+    const count = into.count(parent)
+    if last == "-" {
+        into.insert(parent, count, kid)
+        return .None
+    }
+    const at = numberOf(last) else {
+        return .Some("the place in the list is no number")
+    }
+    if at > count return .Some("the place is past the end of the list")
+    into.insert(parent, at, kid)
+    .None
+}
+
+fn transfer(
+    &into tree,
+    from vec.Vec<String>,
+    path vec.Vec<String>,
+    isCopy bool
+) Option<String> {
+    const node = find(into, from, from.Len()) else {
+        return .Some("there is no value at the source")
+    }
+    if isCopy {
+        const copy = into.copy(node)
+        if into.kinds.Len() >= mostValues() {
+            return .Some("the document grows too large")
+        }
+        return addAt(&into, path, copy)
+    }
+    if isWithin(from, path) {
+        if from.Len() == path.Len() return .None
+        return .Some("a value cannot move into itself")
+    }
+    const reason = removeAt(&into, from) else {
+        return addAt(&into, path, node)
+    }
+    .Some(reason)
+}
+
+// Tells whether a path starts with another one.
+fn isWithin(start vec.Vec<String>, path vec.Vec<String>) bool {
+    if start.Len() > path.Len() return false
+    var out = true
+    start.Each(fn(at usize, part String) void capture(&out, path) {
+        if part != wordOr(path.At(at, text.Copy)) {
+            out = false
+        }
+    })
+    out
+}
+
+fn lastOf(path vec.Vec<String>) String {
+    wordOr(path.At(path.Len() - 1, text.Copy))
+}
+
+// Finds a value by the first parts of a path.
+fn find(from tree, path vec.Vec<String>, count usize) Option<usize> {
+    var node = from.root
+    var at usize = 0
+    while at < count {
+        const part = wordOr(path.At(at, text.Copy))
+        const place = from.step(node, part) else {
+            return .None
+        }
+        node = from.kid(node, place)
+        at += 1
+    }
+    .Some(node)
+}
+
+// Splits a JSON pointer into its parts.
+fn partsOf(pointer String) Option<vec.Vec<String>> {
+    var out = vec.New<String>()
+    if pointer == "" return .Some(out)
+    if !text.StartsWith(pointer, "/") return .None
+    var part = ""
+    var start u64 = 1
+    var at u64 = 1
+    const size = text.ByteLen(pointer)
+    while at < size {
+        const code = byteAt(pointer, at)
+        if code == 47 {
+            out.Push(part + slice(pointer, start, at))
+            part = ""
+            start = at + 1
+        }
+        if code == 126 {
+            const next = byteAt(pointer, at + 1)
+            if next != 48 && next != 49 return .None
+            part = part + slice(pointer, start, at) +
+                ("~" if next == 48 else "/")
+            at += 1
+            start = at + 1
+        }
+        at += 1
+    }
+    out.Push(part + slice(pointer, start, size))
+    .Some(out)
+}
+
+fn byteAt(value String, at u64) u64 {
+    const out = text.ByteAt(value, at) else {
+        return 0
+    }
+    out
+}
+
+fn slice(value String, start u64, end u64) String {
+    const out = text.Slice(value, start, end) else {
+        panic("a place within a character")
+    }
+    out
+}

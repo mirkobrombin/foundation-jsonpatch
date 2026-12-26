@@ -1,0 +1,233 @@
+package jsonpatch
+
+import jsontree
+import std.format
+import std.fs
+import std.text
+
+fn parsed(source String) jsontree.Document {
+    const out = jsontree.Parse(source) else reason {
+        panic(source + ": " + reason)
+    }
+    out
+}
+
+fn load(path String) jsontree.Document {
+    const words = fs.ReadTextSync(path, 1000000) else {
+        panic("no samples")
+    }
+    parsed(words)
+}
+
+fn part(
+    from jsontree.Document,
+    one jsontree.Node,
+    name String
+) Option<jsontree.Document> {
+    const node = from.Field(one, name) else {
+        return .None
+    }
+    .Some(parsed(from.TextOf(node)))
+}
+
+fn equal(left jsontree.Document, right jsontree.Document) bool {
+    left.Same(left.Root(), right, right.Root())
+}
+
+fn isOff(from jsontree.Document, one jsontree.Node) bool {
+    const field = from.Field(one, "disabled") else {
+        return false
+    }
+    const answer = from.AsBool(field) else {
+        return false
+    }
+    answer
+}
+
+fn check(from jsontree.Document, one jsontree.Node) bool {
+    if isOff(from, one) return false
+    const document = part(from, one, "doc") else {
+        return false
+    }
+    const patch = part(from, one, "patch") else {
+        return false
+    }
+    const isWrong = from.Field(one, "error").IsSome()
+    match Apply(document, patch) {
+        Ok(got): {
+            if isWrong {
+                panic(from.TextOf(one) + " gives " + got.Text())
+            }
+            const wanted = part(from, one, "expected") else {
+                return true
+            }
+            if !equal(got, wanted) {
+                panic(from.TextOf(one) + " gives " + got.Text())
+            }
+        }
+        Err(fault): {
+            if !isWrong {
+                panic(from.TextOf(one) + " gives " + fault.Reason)
+            }
+        }
+    }
+    true
+}
+
+fn checkAll(path String) i32 {
+    const from = load(path)
+    var count = 0
+    from.Each(from.Root(), fn(one jsontree.Node) void capture(&count, from) {
+        if check(from, one) {
+            count += 1
+        }
+    })
+    count
+}
+
+test "patches work as in the samples" {
+    expect(checkAll("testdata/spec_tests.json") == 16)
+    expect(checkAll("testdata/tests.json") == 92)
+}
+
+fn applied(document String, patch String) String {
+    match Apply(parsed(document), parsed(patch)) {
+        Ok(got): got.Text()
+        Err(fault): format.U64(u64.From(fault.Operation)) + " " +
+            fault.Reason + (" test" if fault.IsTest else "")
+    }
+}
+
+test "faults name the operation" {
+    const start = "[{\"op\":\"add\",\"path\":\"/b\",\"value\":1},"
+    expect(applied("{}", start + "{\"op\":\"test\",\"path\":\"/b\"," +
+            "\"value\":2}]") == "1 the value is not the expected one test")
+    expect(applied("{}", start + "{\"op\":\"remove\",\"path\":\"/c\"}]") ==
+        "1 there is no value at the path")
+    expect(applied("{}", "{}") == "0 the patch is no list")
+    expect(applied("{\"a\":{}}", "[{\"op\":\"move\",\"from\":\"/a\"," +
+            "\"path\":\"/a/b\"}]") == "0 a value cannot move into itself")
+}
+
+test "copies cannot grow without end" {
+    var patch = "[{\"op\":\"add\",\"path\":\"/-\",\"value\":1}"
+    var turn = 0
+    while turn < 60 {
+        patch = patch + ",{\"op\":\"copy\",\"from\":\"\",\"path\":\"/-\"}"
+        turn += 1
+    }
+    expect(text.EndsWith(applied("[]", patch + "]"), "grows too large"))
+}
+
+test "numbers keep how they were written" {
+    expect(applied("[1.10,12345678901234567890123]",
+            "[{\"op\":\"add\",\"path\":\"/0\",\"value\":1e2}]") ==
+        "[1e2,1.10,12345678901234567890123]")
+}
+
+fn merge(document String, patch String) String {
+    Merge(parsed(document), parsed(patch)).Text()
+}
+
+test "merge patches work as in RFC 7396" {
+    expect(merge("{\"a\":\"b\"}", "{\"a\":\"c\"}") == "{\"a\":\"c\"}")
+    expect(merge("{\"a\":\"b\"}", "{\"b\":\"c\"}") ==
+        "{\"a\":\"b\",\"b\":\"c\"}")
+    expect(merge("{\"a\":\"b\"}", "{\"a\":null}") == "{}")
+    expect(merge("{\"a\":\"b\",\"b\":\"c\"}", "{\"a\":null}") ==
+        "{\"b\":\"c\"}")
+    expect(merge("{\"a\":[\"b\"]}", "{\"a\":\"c\"}") == "{\"a\":\"c\"}")
+    expect(merge("{\"a\":\"c\"}", "{\"a\":[\"b\"]}") == "{\"a\":[\"b\"]}")
+    expect(merge("{\"a\":{\"b\":\"c\"}}",
+            "{\"a\":{\"b\":\"d\",\"c\":null}}") == "{\"a\":{\"b\":\"d\"}}")
+    expect(merge("{\"a\":[{\"b\":\"c\"}]}", "{\"a\":[1]}") == "{\"a\":[1]}")
+    expect(merge("[\"a\",\"b\"]", "[\"c\",\"d\"]") == "[\"c\",\"d\"]")
+    expect(merge("{\"a\":\"b\"}", "[\"c\"]") == "[\"c\"]")
+    expect(merge("{\"a\":\"foo\"}", "null") == "null")
+    expect(merge("{\"a\":\"foo\"}", "\"bar\"") == "\"bar\"")
+    expect(merge("{\"e\":null}", "{\"a\":1}") == "{\"e\":null,\"a\":1}")
+    expect(merge("[1,2]", "{\"a\":\"b\",\"c\":null}") == "{\"a\":\"b\"}")
+    expect(merge("{}", "{\"a\":{\"bb\":{\"ccc\":null}}}") ==
+        "{\"a\":{\"bb\":{}}}")
+}
+
+fn diff(from String, to String) String {
+    Diff(parsed(from), parsed(to)).Text()
+}
+
+test "differences are small" {
+    expect(diff("[1,2,3]", "[1,2.0,3]") == "[]")
+    expect(diff("[1,2,3,4]", "[1,3,4]") ==
+        "[{\"op\":\"remove\",\"path\":\"/1\"}]")
+    expect(diff("[1,3]", "[0,1,2,3]") ==
+        "[{\"op\":\"add\",\"path\":\"/0\",\"value\":0}," +
+        "{\"op\":\"add\",\"path\":\"/2\",\"value\":2}]")
+    expect(diff("{\"a/b\":{\"~\":1},\"c\":2}", "{\"a/b\":{\"~\":3}}") ==
+        "[{\"op\":\"replace\",\"path\":\"/a~1b/~0\",\"value\":3}," +
+        "{\"op\":\"remove\",\"path\":\"/c\"}]")
+}
+
+// Makes a value by chance, and always the same ones.
+struct chance {
+    state u64
+
+    fn below(&self, limit u64) u64 {
+        self.state = (self.state * 69069 + 12345) % 4294967296
+        self.state / 65536 % limit
+    }
+
+    fn value(&self, depth u64) String {
+        const kind = self.below(6 if depth > 0 else 3)
+        if kind < 2 return format.U64(self.below(3))
+        if kind == 2 return "\"x\""
+        const count = self.below(6)
+        var out = ""
+        var at u64 = 0
+        while at < count {
+            const kid = self.value(depth - 1)
+            const key = "\"k" + format.U64(at + self.below(2) * 6) + "\":"
+            if at > 0 {
+                out = out + ","
+            }
+            if kind == 3 {
+                out = out + key
+            }
+            out = out + kid
+            at += 1
+        }
+        if kind == 3 return "{" + out + "}"
+        "[" + out + "]"
+    }
+}
+
+test "differences lead from one document to the other" {
+    var from = chance { state = 7 }
+    var turn = 0
+    while turn < 3000 {
+        const left = parsed(from.value(3))
+        const right = parsed(from.value(3))
+        match Apply(left, Diff(left, right)) {
+            Ok(got): {
+                if !equal(got, right) {
+                    panic(left.Text() + " to " + right.Text())
+                }
+            }
+            Err(fault): panic(left.Text() + ": " + fault.Reason)
+        }
+        const patch = MergeDiff(left, right) else {
+            panic("there are no nulls")
+        }
+        if !equal(Merge(left, patch), right) {
+            panic(left.Text() + " by " + patch.Text())
+        }
+        turn += 1
+    }
+}
+
+test "nulls have no merge patch" {
+    const from = parsed("{\"a\":1}")
+    expect(MergeDiff(from, parsed("{\"a\":null}")).IsNone())
+    expect(MergeDiff(from, parsed("{\"a\":[null]}")).IsSome())
+    expect(MergeDiff(parsed("{\"a\":null}"),
+            parsed("{\"a\":null,\"b\":1}")).IsSome())
+}

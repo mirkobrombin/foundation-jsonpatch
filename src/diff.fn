@@ -1,0 +1,297 @@
+package jsonpatch
+
+import jsontree
+import std.format
+import std.text
+import vec
+
+// Returns the patch that makes the second document of the first. It names what
+// changed as deep as it can. Lists are compared so that a value put into the
+// middle is one operation.
+fn Diff(
+    from jsontree.Document,
+    to jsontree.Document
+) jsontree.Document {
+    var into = jsontree.NewWriter()
+    into.StartList()
+    compare(&into, "", from, from.Root(), to, to.Root())
+    into.End()
+    finished(&into)
+}
+
+fn compare(
+    &into jsontree.Writer,
+    path String,
+    from jsontree.Document,
+    left jsontree.Node,
+    to jsontree.Document,
+    right jsontree.Node
+) void {
+    if from.Same(left, to, right) return
+    if isMap(from, left) && isMap(to, right) {
+        compareMaps(&into, path, from, left, to, right)
+        return
+    }
+    if isList(from, left) && isList(to, right) {
+        compareLists(&into, path, from, left, to, right)
+        return
+    }
+    putValue(&into, "replace", path, to, right)
+}
+
+fn isList(from jsontree.Document, node jsontree.Node) bool {
+    match from.Kind(node) {
+        List: true
+        _: false
+    }
+}
+
+fn putRemove(&into jsontree.Writer, path String) void {
+    into.StartMap()
+    into.Key("op")
+    into.String("remove")
+    into.Key("path")
+    into.String(path)
+    into.End()
+}
+
+fn putValue(
+    &into jsontree.Writer,
+    name String,
+    path String,
+    to jsontree.Document,
+    value jsontree.Node
+) void {
+    into.StartMap()
+    into.Key("op")
+    into.String(name)
+    into.Key("path")
+    into.String(path)
+    into.Key("value")
+    into.Value(to, value)
+    into.End()
+}
+
+fn below(path String, part String) String {
+    text.Copy(path) + "/" + part
+}
+
+// Writes a key as a part of a path.
+fn escaped(key String) String {
+    var out = ""
+    var start u64 = 0
+    var at u64 = 0
+    const size = text.ByteLen(key)
+    while at < size {
+        const code = byteAt(key, at)
+        if code == 47 || code == 126 {
+            const other = "~1" if code == 47 else "~0"
+            out = out + slice(key, start, at) + other
+            start = at + 1
+        }
+        at += 1
+    }
+    out + slice(key, start, size)
+}
+
+fn compareMaps(
+    &into jsontree.Writer,
+    path String,
+    from jsontree.Document,
+    left jsontree.Node,
+    to jsontree.Document,
+    right jsontree.Node
+) void {
+    from.EachField(left, fn(key String, one jsontree.Node) void capture(
+            &into,
+            path,
+            from,
+            to,
+            right
+        ) {
+            const place = below(path, escaped(key))
+            const next = to.Field(right, key) else {
+                putRemove(&into, place)
+                return
+            }
+            compare(&into, place, from, one, to, next)
+        })
+    to.EachField(right, fn(key String, one jsontree.Node) void capture(
+            &into,
+            path,
+            from,
+            left,
+            to
+        ) {
+            const before = from.Field(left, key)
+            if before.IsSome() return
+            putValue(&into, "add", below(path, escaped(key)), to, one)
+        })
+}
+
+// Two lists with what they share.
+struct pair {
+    // Holds the place in the second list of what is the same in the first,
+    // counted from one, or zero.
+    partners vec.Words
+    left usize
+    right usize
+}
+
+fn compareLists(
+    &into jsontree.Writer,
+    path String,
+    from jsontree.Document,
+    left jsontree.Node,
+    to jsontree.Document,
+    right jsontree.Node
+) void {
+    const both = paired(from, left, to, right)
+    var old usize = 0
+    var fresh usize = 0
+    var place usize = 0
+    while old < both.left || fresh < both.right {
+        var oldEnd = old
+        while oldEnd < both.left && both.partners.At(oldEnd) == 0 {
+            oldEnd += 1
+        }
+        var newEnd = both.right
+        if oldEnd < both.left {
+            newEnd = usize.From(both.partners.At(oldEnd) - 1)
+        }
+        while old < oldEnd || fresh < newEnd {
+            const here = below(path, format.U64(u64.From(place)))
+            if fresh == newEnd {
+                putRemove(&into, here)
+                old += 1
+                continue
+            }
+            const value = itemOf(to, right, fresh)
+            fresh += 1
+            place += 1
+            if old == oldEnd {
+                putValue(&into, "add", here, to, value)
+                continue
+            }
+            compare(&into, here, from, itemOf(from, left, old), to, value)
+            old += 1
+        }
+        // What follows is the same in both.
+        if old < both.left {
+            old += 1
+            fresh += 1
+            place += 1
+        }
+    }
+}
+
+fn itemOf(
+    from jsontree.Document,
+    list jsontree.Node,
+    at usize
+) jsontree.Node {
+    const out = from.Item(list, at) else {
+        panic("a place past the end of a list")
+    }
+    out
+}
+
+// Finds what two lists share in the same order: all at their starts and ends,
+// and between them the longest row, unless that is too much work.
+fn paired(
+    from jsontree.Document,
+    left jsontree.Node,
+    to jsontree.Document,
+    right jsontree.Node
+) pair {
+    var out = pair {
+        partners = vec.NewWords()
+        left = from.Len(left)
+        right = to.Len(right)
+    }
+    out.partners.Resize(out.left, 0)
+    var start usize = 0
+    while isPair(from, left, start, to, right, start) {
+        out.partners.Set(start, u64.From(start) + 1)
+        start += 1
+    }
+    var leftEnd = out.left
+    var rightEnd = out.right
+    while leftEnd > start && rightEnd > start &&
+        isPair(from, left, leftEnd - 1, to, right, rightEnd - 1) {
+        leftEnd -= 1
+        out.partners.Set(leftEnd, u64.From(rightEnd))
+        rightEnd -= 1
+    }
+    const rows = leftEnd - start
+    const columns = rightEnd - start
+    if rows == 0 || columns == 0 || rows > 1000000 / columns return out
+    const lengths = rowsOf(from, left, to, right, start, rows, columns)
+    var row usize = 0
+    var column usize = 0
+    while row < rows && column < columns {
+        const here = lengths.At(row * (columns + 1) + column)
+        const under = lengths.At((row + 1) * (columns + 1) + column)
+        const beside = lengths.At(row * (columns + 1) + column + 1)
+        if here == under {
+            row += 1
+            continue
+        }
+        if here == beside {
+            column += 1
+            continue
+        }
+        out.partners.Set(start + row, u64.From(start + column) + 1)
+        row += 1
+        column += 1
+    }
+    out
+}
+
+fn isPair(
+    from jsontree.Document,
+    left jsontree.Node,
+    leftAt usize,
+    to jsontree.Document,
+    right jsontree.Node,
+    rightAt usize
+) bool {
+    const first = from.Item(left, leftAt) else {
+        return false
+    }
+    const second = to.Item(right, rightAt) else {
+        return false
+    }
+    from.Same(first, to, second)
+}
+
+// Returns for each two places how much the lists share from there on.
+fn rowsOf(
+    from jsontree.Document,
+    left jsontree.Node,
+    to jsontree.Document,
+    right jsontree.Node,
+    start usize,
+    rows usize,
+    columns usize
+) vec.Words {
+    var out = vec.NewWords()
+    out.Resize((rows + 1) * (columns + 1), 0)
+    var row = rows
+    while row > 0 {
+        row -= 1
+        var column = columns
+        while column > 0 {
+            column -= 1
+            const place = row * (columns + 1) + column
+            const under = out.At(place + columns + 1)
+            const beside = out.At(place + 1)
+            var best = under if under > beside else beside
+            if isPair(from, left, start + row, to, right, start + column) {
+                best = out.At(place + columns + 2) + 1
+            }
+            out.Set(place, best)
+        }
+    }
+    out
+}

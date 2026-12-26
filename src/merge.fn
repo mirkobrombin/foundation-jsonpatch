@@ -1,0 +1,187 @@
+package jsonpatch
+
+import jsontree
+
+// Applies a merge patch after RFC 7396: a document of which each part takes
+// the place of the same one, and in which null removes a key. Lists are
+// replaced as a whole.
+fn Merge(
+    document jsontree.Document,
+    patch jsontree.Document
+) jsontree.Document {
+    var into = newTree()
+    const before = into.load(document, document.Root())
+    const root = merged(&into, .Some(before), patch, patch.Root())
+    const out = into.document(root) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn isMap(from jsontree.Document, node jsontree.Node) bool {
+    match from.Kind(node) {
+        Map: true
+        _: false
+    }
+}
+
+fn isNothing(from jsontree.Document, node jsontree.Node) bool {
+    match from.Kind(node) {
+        Null: true
+        _: false
+    }
+}
+
+fn merged(
+    &into tree,
+    target Option<usize>,
+    patch jsontree.Document,
+    node jsontree.Node
+) usize {
+    if !isMap(patch, node) return into.load(patch, node)
+    const out = mapOr(&into, target)
+    patch.EachField(node, fn(
+            key String,
+            one jsontree.Node
+        ) void capture(&into, out, patch) {
+            const place = into.placeOf(out, key)
+            if isNothing(patch, one) {
+                match place {
+                    Some(at): into.cut(out, at)
+                    None: {}
+                }
+                return
+            }
+            const before Option<usize> = match place {
+                Some(at): .Some(into.kid(out, at))
+                None: .None
+            }
+            const kid = merged(&into, before, patch, one)
+            into.setKey(out, key, kid)
+        })
+    out
+}
+
+// Returns a value that is a map, or an empty one.
+fn mapOr(&into tree, target Option<usize>) usize {
+    const known = target else {
+        return into.put(2, "")
+    }
+    if into.kinds.At(known) == 2 return known
+    into.put(2, "")
+}
+
+// Returns the merge patch that makes the second document of the first. There
+// is none when a key gets the value null, which such a patch cannot say.
+fn MergeDiff(
+    from jsontree.Document,
+    to jsontree.Document
+) Option<jsontree.Document> {
+    var into = jsontree.NewWriter()
+    if !putMerge(&into, from, .Some(from.Root()), to, to.Root()) {
+        return .None
+    }
+    .Some(finished(&into))
+}
+
+fn finished(&into jsontree.Writer) jsontree.Document {
+    const words = into.Finish() else reason {
+        panic(reason)
+    }
+    const out = jsontree.Parse(words) else reason {
+        panic(reason)
+    }
+    out
+}
+
+// Writes what must change. It returns false when that cannot be said.
+fn putMerge(
+    &into jsontree.Writer,
+    from jsontree.Document,
+    before Option<jsontree.Node>,
+    to jsontree.Document,
+    node jsontree.Node
+) bool {
+    if !isMap(to, node) {
+        into.Value(to, node)
+        return true
+    }
+    const known = mapNode(from, before)
+    into.StartMap()
+    putGone(&into, from, known, to, node)
+    var isFine = true
+    to.EachField(node, fn(key String, one jsontree.Node) void capture(
+            &into,
+            &isFine,
+            from,
+            known,
+            to
+        ) {
+            const old = fieldOf(from, known, key)
+            if !isFine || isSame(from, old, to, one) return
+            if isNothing(to, one) {
+                isFine = false
+                return
+            }
+            into.Key(key)
+            isFine = putMerge(&into, from, old, to, one)
+        })
+    into.End()
+    isFine
+}
+
+fn putGone(
+    &into jsontree.Writer,
+    from jsontree.Document,
+    before Option<jsontree.Node>,
+    to jsontree.Document,
+    node jsontree.Node
+) void {
+    const known = before else {
+        return
+    }
+    from.EachField(known, fn(key String, one jsontree.Node) void capture(
+            &into,
+            to,
+            node
+        ) {
+            const next = to.Field(node, key)
+            if next.IsSome() return
+            into.Key(key)
+            into.Null()
+        })
+}
+
+fn mapNode(
+    from jsontree.Document,
+    node Option<jsontree.Node>
+) Option<jsontree.Node> {
+    const known = node else {
+        return .None
+    }
+    if !isMap(from, known) return .None
+    .Some(known)
+}
+
+fn fieldOf(
+    from jsontree.Document,
+    map Option<jsontree.Node>,
+    key String
+) Option<jsontree.Node> {
+    const known = map else {
+        return .None
+    }
+    from.Field(known, key)
+}
+
+fn isSame(
+    from jsontree.Document,
+    before Option<jsontree.Node>,
+    to jsontree.Document,
+    node jsontree.Node
+) bool {
+    const known = before else {
+        return false
+    }
+    from.Same(known, to, node)
+}

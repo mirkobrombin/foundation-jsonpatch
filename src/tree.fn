@@ -1,0 +1,278 @@
+package jsonpatch
+
+import jsontree
+import std.parse
+import std.text
+import vec
+
+// A document that can be changed. Each value has a number.
+struct tree {
+    // Holds 0 for a value without others, 1 for a list and 2 for a map.
+    kinds vec.Words
+    // Holds what is written for a value without others.
+    raws vec.Vec<String>
+    // Holds the keys of maps.
+    keys vec.Vec<vec.Vec<String>>
+    // Holds the values of lists and maps.
+    kids vec.Vec<vec.Words>
+    root usize
+
+    fn put(&self, kind u64, raw String) usize {
+        self.kinds.Push(kind)
+        self.raws.Push(text.Copy(raw))
+        self.keys.Push(vec.New<String>())
+        self.kids.Push(vec.NewWords())
+        self.kinds.Len() - 1
+    }
+
+    // Takes over a value of a document with all that it holds.
+    fn load(&self, from jsontree.Document, node jsontree.Node) usize {
+        match from.Kind(node) {
+            Map: self.loadMap(from, node)
+            List: self.loadList(from, node)
+            _: self.put(0, from.Raw(node))
+        }
+    }
+
+    fn loadMap(&self, from jsontree.Document, node jsontree.Node) usize {
+        const out = self.put(2, "")
+        from.EachField(node, fn(
+                key String,
+                one jsontree.Node
+            ) void capture(&self, from, out) {
+                const kid = self.load(from, one)
+                self.append(out, key, kid)
+            })
+        out
+    }
+
+    fn loadList(&self, from jsontree.Document, node jsontree.Node) usize {
+        const out = self.put(1, "")
+        from.Each(node, fn(one jsontree.Node) void capture(
+                &self,
+                from,
+                out
+            ) {
+                const kid = self.load(from, one)
+                self.insert(out, self.count(out), kid)
+            })
+        out
+    }
+
+    // Copies a value with all that it holds.
+    fn copy(&self, node usize) usize {
+        const raw = wordOr(self.raws.At(node, text.Copy))
+        const out = self.put(self.kinds.At(node), raw)
+        const isMap = self.kinds.At(node) == 2
+        const count = self.count(node)
+        var at usize = 0
+        while at < count && self.kinds.Len() < mostValues() {
+            const kid = self.copy(self.kid(node, at))
+            if isMap {
+                self.append(out, self.key(node, at), kid)
+            } else {
+                self.insert(out, at, kid)
+            }
+            at += 1
+        }
+        out
+    }
+
+    fn count(self, node usize) usize {
+        var out usize = 0
+        const isThere = self.kids.Visit(node, fn(
+                some vec.Words
+            ) void capture(&out) {
+                out = some.Len()
+            })
+        discard isThere
+        out
+    }
+
+    fn kid(self, node usize, at usize) usize {
+        var out u64 = 0
+        const isThere = self.kids.Visit(node, fn(
+                some vec.Words
+            ) void capture(&out, at) {
+                out = some.At(at)
+            })
+        discard isThere
+        usize.From(out)
+    }
+
+    fn key(self, node usize, at usize) String {
+        var out = ""
+        const isThere = self.keys.Visit(node, fn(
+                some vec.Vec<String>
+            ) void capture(&out, at) {
+                out = wordOr(some.At(at, text.Copy))
+            })
+        discard isThere
+        out
+    }
+
+    // Finds the place of a key in a map.
+    fn placeOf(self, node usize, key String) Option<usize> {
+        const count = self.count(node)
+        var at usize = 0
+        while at < count {
+            var isSame = false
+            const isThere = self.keys.Visit(node, fn(
+                    some vec.Vec<String>
+                ) void capture(&isSame, at, key) {
+                    discard some.Visit(at, fn(one String) void capture(
+                            &isSame,
+                            key
+                        ) {
+                            isSame = text.Compare(one, key) == 0
+                        })
+                })
+            if isThere && isSame return .Some(at)
+            at += 1
+        }
+        .None
+    }
+
+    // Finds the place of a value by a part of a path.
+    fn step(self, node usize, part String) Option<usize> {
+        const kind = self.kinds.At(node)
+        if kind == 2 return self.placeOf(node, part)
+        if kind == 0 return .None
+        const at = numberOf(part) else {
+            return .None
+        }
+        if at >= self.count(node) return .None
+        .Some(at)
+    }
+
+    // Adds a value to a map without a look at the keys that are there.
+    fn append(&self, node usize, key String, kid usize) void {
+        discard self.keys.Edit(node, fn(
+                &some vec.Vec<String>
+            ) void capture(key) {
+                some.Push(text.Copy(key))
+            })
+        discard self.kids.Edit(node, fn(&some vec.Words) void capture(kid) {
+            some.Push(u64.From(kid))
+        })
+    }
+
+    fn insert(&self, node usize, at usize, kid usize) void {
+        discard self.kids.Edit(node, fn(&some vec.Words) void capture(
+                at,
+                kid
+            ) {
+                some.Push(u64.From(kid))
+                var place = some.Len() - 1
+                while place > at {
+                    some.Set(place, some.At(place - 1))
+                    place -= 1
+                }
+                some.Set(at, u64.From(kid))
+            })
+    }
+
+    fn change(&self, node usize, at usize, kid usize) void {
+        discard self.kids.Edit(node, fn(&some vec.Words) void capture(
+                at,
+                kid
+            ) {
+                some.Set(at, u64.From(kid))
+            })
+    }
+
+    fn cut(&self, node usize, at usize) void {
+        discard self.kids.Edit(node, fn(&some vec.Words) void capture(at) {
+            var place = at
+            while place + 1 < some.Len() {
+                some.Set(place, some.At(place + 1))
+                place += 1
+            }
+            discard some.Pop()
+        })
+        if self.kinds.At(node) != 2 return
+        discard self.keys.Edit(node, fn(
+                &some vec.Vec<String>
+            ) void capture(at) {
+                discard some.Remove(at)
+            })
+    }
+
+    // Puts a value under a key, in place of one that is there.
+    fn setKey(&self, node usize, key String, kid usize) void {
+        const at = self.placeOf(node, key) else {
+            self.append(node, key, kid)
+            return
+        }
+        self.change(node, at, kid)
+    }
+
+    fn write(self, node usize, &into jsontree.Writer) void {
+        const kind = self.kinds.At(node)
+        if kind == 0 {
+            const raw = wordOr(self.raws.At(node, text.Copy))
+            const one = jsontree.Parse(raw) else reason {
+                panic(reason)
+            }
+            into.Value(one, one.Root())
+            return
+        }
+        if kind == 1 {
+            into.StartList()
+        } else {
+            into.StartMap()
+        }
+        const count = self.count(node)
+        var at usize = 0
+        while at < count {
+            if kind == 2 {
+                into.Key(self.key(node, at))
+            }
+            self.write(self.kid(node, at), &into)
+            at += 1
+        }
+        into.End()
+    }
+
+    fn document(self, node usize) Result<jsontree.Document, String> {
+        var into = jsontree.NewWriter()
+        self.write(node, &into)
+        const out = into.Finish() else reason {
+            return .Err(reason)
+        }
+        jsontree.Parse(out)
+    }
+}
+
+// Bounds what copies can grow to, as each one can double the document.
+fn mostValues() usize {
+    4000000
+}
+
+fn newTree() tree {
+    tree {
+        kinds = vec.NewWords()
+        raws = vec.New<String>()
+        keys = vec.New<vec.Vec<String>>()
+        kids = vec.New<vec.Words>()
+        root = 0
+    }
+}
+
+fn wordOr(word Option<String>) String {
+    match word {
+        Some(known): text.Copy(known)
+        None: ""
+    }
+}
+
+// Reads a place in a list. It has no zeros at its start.
+fn numberOf(part String) Option<usize> {
+    if part == "0" return .Some(0)
+    if text.StartsWith(part, "0") || text.StartsWith(part, "+") return .None
+    const out = parse.U64(part) else {
+        return .None
+    }
+    if out > 4294967295 return .None
+    .Some(usize.From(out))
+}
